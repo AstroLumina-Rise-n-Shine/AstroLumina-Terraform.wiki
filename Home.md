@@ -35,6 +35,7 @@ AstroLumina-Terraform/
 | --- | --- |
 | [[Environments]] | The three roots, one-environment-at-a-time, sizing, labeling, fixed IPs, remote state |
 | [[Operations]] | `tf.sh` lifecycle, VM access, Tailscale, split-DNS sync, 9p share, troubleshooting, state-safety rules, CI validation |
+| [[Terragrunt]] | What Terragrunt adds to Terraform, when it helps, and how it differs from this repository's current workflow |
 
 ## Related
 
