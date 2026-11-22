@@ -1,160 +1,208 @@
 # Operations
 
-Day-to-day operation of the RKE2/KVM Terraform root: the `tf.sh` lifecycle,
-VM access, Tailscale and split-DNS, the read-only 9p share of the
-Kubernetes manifests, troubleshooting, and the state-safety + CI validation
-rules. Prerequisites and system requirements (libvirt packages, AppArmor
-note, storage pool) are in the root
-[README](https://github.com/AstroLumina-Rise-n-Shine/AstroLumina-Terraform/blob/main/README.md);
-environment selection rules are in [[Environments]].
+Day-to-day operation of the RKE2 cluster on dual platforms (libvirt/Proxmox): the `tf.sh` lifecycle, VM access, Tailscale and split-DNS, the read-only 9p share of the Kubernetes manifests, troubleshooting, and the state-safety + CI validation rules.
 
-## First-time setup
+Prerequisites: [[Prerequisites-Local]] (libvirt) or [[Prerequisites-Remote]] (Proxmox). Environment selection rules: [[Environments]].
 
+---
+
+## `tf.sh` — Dual-Platform Helper
+
+```bash
+# Syntax
+./tf.sh [local|remote] [environment] [command]
+
+# Examples
+./tf.sh local development apply
+./tf.sh remote staging plan
+TF_PLATFORM=local TF_ENV=production ./tf.sh validate
+```
+
+### Commands
+
+| Command | Platform | Description |
+|---------|----------|-------------|
+| `init` | both | Download images / check deps, bootstrap S3 state bucket, `terraform init` |
+| `fmt` | both | Reformat `.tf` files recursively |
+| `validate` | both | Dry-check syntax and module references |
+| `plan` | both | Show what `apply` would do |
+| `apply` | both | Create/update VMs; wait for cloud-init + Tailscale; then `dns-sync` |
+| `destroy` | both | Destroy everything managed by this env |
+| `start [timeout]` | local | Start VMs, bring Tailscale up on each node |
+| `stop` | local | Graceful shutdown VMs |
+| `force-stop` | local | Force stop VMs |
+| `ips` | local | Show DHCP leases / VM status |
+| `wait [timeout]` | both | Wait for cloud-init done + Tailscale up on all VMs |
+| `dns-sync` | both | Repoint k8s.astrolumina.ro split-DNS at worker-01's live tailnet IP |
+| `status` | both | Show running VMs (local: `virsh list`; remote: TF output) |
+| `init-pve` | remote | Pre-flight checks: API, auth, storage, bridge, template, SSH |
+| `recreate-network` | local | Recreate libvirt network from `configs/local/network.xml` |
+| `download-iso` | remote | Download Ubuntu 24.04 cloud image to `~/ISOs/` |
+| `upload-iso` | remote | Upload ISO to Proxmox storage via API |
+| `create-template` | remote | Create cloud-init template VM 9000 on Proxmox |
+
+### Remote Pre-Flight (`init-pve`)
+
+```bash
+# Read-only checks
+./tf.sh remote development init-pve
+
+# With auto-creation of template if missing (requires SSH to PVE host)
+./tf.sh remote development init-pve --auto-create-template
+```
+
+**7 checks performed:**
+1. API reachability (HTTPS to `PM_API_URL`)
+2. Authentication (token)
+3. Storage pools (verify `local`/`local-lvm` exist)
+4. Bridge `vmbr0` (via SSH)
+5. Snippets directory (`/var/lib/vz/snippets/`)
+6. Cloud-init template (VM 9000)
+7. SSH reachability (for snippet upload)
+
+---
+
+## First-Time Setup
+
+### Local (libvirt)
 ```bash
 sudo apt-get update
 sudo apt-get install -y qemu-system-x86 libvirt-daemon-system \
     libvirt-clients bridge-utils terraform
 
 kvm-ok && virt-host-validate          # virtualization check
-./tf.sh init                          # base image + network + state backend + terraform init
+./tf.sh local recreate-network        # create libvirt network "local"
+./tf.sh local init-images             # download + convert Ubuntu image
+./tf.sh local development apply       # deploy
 ```
 
-`tf.sh init`:
+### Remote (Proxmox)
+```bash
+# Export all required env vars (no defaults!)
+export PM_API_URL="https://192.168.100.200:8006/"
+export PM_USER="root@pam"
+export PM_PASSWD="<root-password>"
+export PM_NODE="danel"
+export PM_API_TOKEN_ID="root@pam!ProxmoxRoot=<UUID>"
+export PM_API_TOKEN_SECRET="<api-token-secret>"
 
-1. Downloads the Ubuntu 24.04 server cloud image to
-   `/var/lib/libvirt/images/` and converts it to QCOW2.
-2. Ensures the libvirt network from `configs/network-default.xml`
-   (DHCP reservations; can also be done manually with `virsh net-define`
-   etc.).
-3. Ensures the remote-state backend exists (idempotent; fails loudly when
-   Floci or the AWS CLI are absent — see [[Environments]]).
-4. Runs `terraform -chdir=environments/<env> init`.
+./tf.sh remote development init-pve           # pre-flight
+./tf.sh remote development download-iso       # get ISO
+./tf.sh remote development upload-iso         # upload to PVE storage
+./tf.sh remote development create-template    # create template VM 9000
+./tf.sh remote development apply              # deploy
+```
 
-With AppArmor enabled, libvirtd may refuse to start the VMs:
-`sudo systemctl stop apparmor && sudo systemctl restart libvirtd`
-(lab machine only).
+---
 
-## The `tf.sh` command set
+## VM Access
 
-`[env]` is `development` (default), `staging` or `production`. A leading
-environment name is consumed as the selector; `TF_ENV` selects silently;
-otherwise an interactive prompt asks. All Terraform runs go through
-`-chdir=environments/<env>`, which holds that env's own state file.
-
-| Command | What it does |
-| --- | --- |
-| `./tf.sh [env] init` | Base images, network, state backend, `terraform init` |
-| `./tf.sh [env] apply` | Creates the VMs with fixed IPs (192.168.122.10/.11/.12); then waits for readiness and runs `dns-sync` |
-| `./tf.sh [env] destroy` | Destroys all VMs |
-| `./tf.sh start [timeout]` | Starts the VMs, waits for SSH per node (static IPs), verifies hostnames, then re-connects Tailscale where down |
-| `./tf.sh stop` | Graceful shutdown of all VMs |
-| `./tf.sh force-stop` | Force-stops (destroys) the VMs |
-| `./tf.sh ips` | Shows DHCP leases (display-only) and VM status |
-| `./tf.sh wait [timeout]` | Waits for cloud-init done + Tailscale up on all VMs (default 600 s) |
-| `./tf.sh dns-sync` | Repoints `k8s.astrolumina.ro` split-DNS at worker-01's live tailnet IP |
-| `./tf.sh status` | `virsh list --all` |
-| `./tf.sh recreate-network` | Recreates the libvirt network (for new MACs) |
-
-## Operational safety rails baked into `tf.sh`
-
-- **Node identity is verified, never assumed.** On `start`, each reached
-  host's OS hostname must EXACTLY equal the expected hostname from the
-  node inventory, and all three hostnames must be pairwise distinct — a
-  swapped IP or duplicate box fails loudly instead of receiving commands
-  meant for another node.
-- **Static reservation IPs are the addressing ground truth**; the DHCP
-  lease table keeps stale entries and is display-only.
-- **Secrets never enter the repo.** The Tailscale auth key and API token
-  are read from the OS environment (`.env`, not committed) and forwarded
-  as `TF_VAR_*`; stdin is closed on non-interactive `tailscale up` calls
-  so a login prompt can never hang the script.
-- **One environment at a time** (see [[Environments]]) — `apply` runs twice
-  on first creation (the second run picks up DHCP IPs).
-
-## Tailscale + split DNS
-
-Cloud-init joins every VM to the tailnet at first boot
-(`tailscale_auth_key`). After a rebuild the worker may get a new tailnet
-IP, so `apply` ends with `wait` + `dns-sync`: the on-VM dnsmasq zone is
-refreshed and the Tailscale admin split-DNS entry for
-`k8s.astrolumina.ro` is merged (never overwritten) to point at worker-01's
-live 100.x address, verified with a `dig` query before reporting success.
-
-## VM access
+### SSH Config (per platform)
 
 ```bash
-terraform -chdir=environments/development output ssh_connection_info
-./tf.sh ips
-ssh ubuntu@<VM_IP>          # password: ubuntu
-# or via configs/ssh_config aliases (rke2-cp-01, rke2-worker-01/02)
+# Local (libvirt)
+ssh -F configs/local/ssh_config rke2-lbvrt-cp-01
+ssh -F configs/local/ssh_config rke2-lbvrt-wk-01
+
+# Remote (Proxmox)
+ssh -F configs/remote/ssh_config rke2-qm-cp-01
+ssh -F configs/remote/ssh_config rke2-qm-wk-01
 ```
 
-Troubleshooting quick hits (full list in the README): `virsh list --all`,
-AppArmor stop + `libvirtd` restart, `virsh console rke2-cp-01`,
-`virsh net-dhcp-leases default`, `virt-host-validate`.
+**Host mappings:**
 
-## The 9p read-only share (Kubernetes manifests)
+| Platform | Host | IP |
+|----------|------|-----|
+| local | rke2-lbvrt-cp-01 | 192.168.200.210 |
+| local | rke2-lbvrt-wk-01 | 192.168.200.211 |
+| local | rke2-lbvrt-wk-02 | 192.168.200.212 |
+| remote | rke2-qm-cp-01 | 192.168.100.210 |
+| remote | rke2-qm-wk-01 | 192.168.100.211 |
+| remote | rke2-qm-wk-02 | 192.168.100.212 |
 
-The sibling `AstroLumina-Kubernetes` repo is shared **read-only** into all
-three VMs via libvirt `filesystems` + a cloud-init 9p mount; after boot it
-appears at `/mnt/k8s/<environment>/` on any VM:
+Both configs use `User ubuntu`, `IdentityFile ~/.ssh/id_ed25519`, `StrictHostKeyChecking no`.
 
+### Direct SSH (if not using ssh_config)
 ```bash
-ls /mnt/k8s/development/
-kubectl apply -k /mnt/k8s/development/
-mount | grep /mnt/k8s      # 9p, ro
+# Local
+ssh ubuntu@192.168.200.210
+
+# Remote
+ssh ubuntu@192.168.100.210
 ```
 
-Host requirements (otherwise the VM fails to start or the mount is
-missing): qemu must be able to read the path and the directory must exist
-at `terraform apply` time. The `target.dir` tag must stay identical to the
-one in cloud-init or mounting fails at boot.
+---
 
-## State-safety rules
+## Tailscale & Split-DNS
 
-- Never edit state files by hand; the root-level `terraform.tfstate*` files
-  are the legacy pre-split state (see the adoption note in
-  [[Environments]]) and are only kept until the migration is verified.
-- Never run `terraform apply` against two environments at once; `destroy`
-  the live environment first.
-- CI never initializes the real backend: it runs
-  `terraform init -backend=false`, so **no Floci is needed in CI** and no
-  pipeline can touch remote state or locks.
-
-## CI validation and what happens on a PR
-
-No repo workflow ever applies anything. The `Terraform CI` workflow
-(`.github/workflows/terraform-ci.yml`) runs:
-
-| Job | Check |
-| --- | --- |
-| `Terraform fmt` | `terraform fmt -check -recursive -diff` |
-| `Validate` | `terraform init -backend=false` + `terraform validate` per environment |
-| `TFLint` | `tflint --init`, then `tflint --recursive --force --format compact` |
-| `Trivy` | IaC scan (`trivy config`), SARIF uploaded to code scanning |
-| `ShellCheck` | static analysis of `tf.sh` |
-| `Gitleaks` | secret scan (`gitleaks detect`, pinned OSS binary, `.gitleaks.toml`) |
-
-The full path a change takes — from PR to applied infra — is:
-
-```mermaid
-flowchart TD
-    A["Change PR opened<br/>(tf + tfvars)"] --> B["CI: Terraform CI<br/>fmt · validate (no backend)<br/>tflint · Trivy · ShellCheck · Gitleaks"]
-    B --> C{"CI green?"}
-    C -- no --> A
-    C -- yes --> D["Manual merge<br/>(protected `main`, Production ruleset)<br/>see org governance wiki"]
-    D --> E["Choose exactly ONE environment<br/>(one env at a time on this laptop)"]
-    E --> F["./tf.sh [env] init<br/>base images · network · state backend · init"]
-    F --> G["./tf.sh [env] apply<br/>(terraform apply -auto-approve)<br/>first creation: run applies twice for DHCP IPs"]
-    G --> H["wait: cloud-init done +<br/>Tailscale up, identity-verified nodes"]
-    H --> I["dns-sync: split-DNS zone<br/>pointed at worker-01's tailnet IP"]
-    I --> J["Cluster usable: RKE2 bootstrap via<br/>AstroLumina-Ansible, manifests via<br/>AstroLumina-Kubernetes (/mnt/k8s 9p share)"]
-    J --> K["./tf.sh [env] destroy<br/>before switching environments"]
+### Tailscale Auth
+```bash
+# Generate reusable auth key at https://login.tailscale.com/admin/settings/keys
+export TAILSCALE_AUTH_KEY="tskey-auth-<key>"
+export TAILSCALE_SUFFIX="<your-tailnet>.ts.net"
 ```
+`tf.sh apply` exports these as `TF_VAR_tailscale_auth_key` and `TF_VAR_tailscale_suffix` for Terraform.
 
-## Where to go next
+### Split-DNS (`dns-sync`)
+After `apply` (or manually via `./tf.sh <platform> <env> dns-sync`):
 
-- [[Environments]] — roots, sizing, remote state.
-- [`AstroLumina-Ansible`](https://github.com/AstroLumina-Rise-n-Shine/AstroLumina-Ansible) wiki — RKE2 configuration on these VMs.
-- [`AstroLumina-Kubernetes`](https://github.com/AstroLumina-Rise-n-Shine/AstroLumina-Kubernetes) wiki — what runs in the cluster.
-- [Org governance wiki](https://github.com/AstroLumina-Rise-n-Shine/.github/wiki/Org-Governance) — why `main` is protected the way it is.
+- Queries Tailscale for `rke2-*-wk-01` tailnet IP
+- Updates local `/etc/hosts` (or your DNS) for `k8s.astrolumina.ro` → that IP
+- Allows `kubectl` / browser to reach the cluster via MagicDNS name
+
+---
+
+## 9p Read-Only Manifest Share
+
+The `libvirt_vm` module mounts the Kubernetes manifests directory via 9p (virtiofs) into each VM at `/mnt/k8s-manifests` (read-only). This is how the VMs get their static pods / `kubelet` config without baking manifests into the image.
+
+On Proxmox, this is not used — manifests are delivered via cloud-init snippets.
+
+---
+
+## State Safety Rules
+
+1. **One env at a time** — destroy before switching env/platform
+2. **Never `terraform apply` directly** — always via `tf.sh` (sets env vars, waits, dns-sync)
+3. **Validate before apply** — `./tf.sh <platform> <env> validate`
+4. **Plan before apply** — `./tf.sh <platform> <env> plan`
+5. **State backend is Floci** — bucket `astrolumina-terraform-state`, lock via S3 conditional writes
+
+---
+
+## CI Validation (No Real Resources)
+
+All 6 environments validated in CI with:
+```bash
+terraform -chdir=environments/local/<env> init -backend=false
+terraform -chdir=environments/local/<env> validate
+terraform -chdir=environments/remote/<env> init -backend=false
+terraform -chdir=environments/remote/<env> validate
+```
+No VMs created — only syntax, references, and provider config checked.
+
+---
+
+## Troubleshooting
+
+| Issue | Platform | Solution |
+|-------|----------|----------|
+| `libvirtd` not running | local | `sudo systemctl start libvirtd && sudo systemctl enable libvirtd` |
+| User not in libvirt group | local | `sudo usermod -aG libvirt $USER` then re-login |
+| Network `local` not found | local | `./tf.sh local recreate-network` |
+| Permission denied on images | local | `sudo chown libvirt-qemu:kvm /var/lib/libvirt/images/*.qcow2` |
+| API connection refused | remote | Check firewall (port 8006), verify `PM_API_URL` |
+| Authentication failed | remote | Verify `PM_API_TOKEN_ID` and `PM_API_TOKEN_SECRET` |
+| Template not found (VM 9000) | remote | `./tf.sh remote <env> create-template` |
+| SSH upload fails | remote | Ensure `PM_PASSWD` set or root SSH key authorized |
+| Storage `local` missing | remote | `pvesm add dir local -path /var/lib/vz` on PVE host |
+| Bridge `vmbr0` missing | remote | Configure in `/etc/network/interfaces` on PVE host |
+
+---
+
+## Related Pages
+
+- [[Home]] — overview, quick start, naming convention
+- [[Environments]] — environment layout, state isolation
+- [[Prerequisites-Local]] — libvirt setup details
+- [[Prerequisites-Remote]] — Proxmox setup details
